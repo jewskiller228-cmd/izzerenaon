@@ -126,4 +126,172 @@ async def cmd_cancel(message: Message):
     if reply_state.pop(message.from_user.id, None):
         await message.answer("❌ Ответ на пост отменён. Можешь просто написать обычный панч.")
     else:
-        await message.answer("
+        await message.answer("Нечего отменять.")
+
+
+@dp.message(CommandStart(), F.chat.type == "private")
+async def cmd_start(message: Message, command: CommandObject):
+    args = command.args
+    if args and args.startswith("reply_"):
+        try:
+            post_id = int(args.split("_")[1])
+            reply_state[message.from_user.id] = post_id
+            text = (
+                f'↩️ Ты пишешь анонимный ответ на <a href="{post_link(post_id)}">пост #{post_id}</a>.\n\n'
+                f"Отправь своё сообщение (или нажми /cancel для отмены):"
+            )
+            await message.answer(text, disable_web_page_preview=True)
+            return
+        except ValueError:
+            pass
+
+    reply_state.pop(message.from_user.id, None)
+    await message.answer(WELCOME_TEXT)
+
+
+@dp.message(F.chat.type == "private")
+async def handle_suggestion(message: Message):
+    user = message.from_user
+    user_id = user.id
+
+    if is_banned(user_id):
+        await message.answer("🚫 Ты в бане и не можешь отправлять сообщения.")
+        return
+
+    now = time.time()
+    if user_id in last_msg_time and (now - last_msg_time[user_id]) < COOLDOWN_SECONDS:
+        left = int(COOLDOWN_SECONDS - (now - last_msg_time[user_id]))
+        await message.answer(f"⏳ Не так быстро! Подожди ещё {left} сек.")
+        return
+
+    save_user(user_id, f"@{user.username}" if user.username else None, user.full_name)
+    reply_post_id = reply_state.pop(user_id, 0)
+
+    try:
+        sent = await bot.copy_message(
+            chat_id=ADMIN_GROUP_ID,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+            reply_markup=mod_keyboard(user_id, reply_post_id),
+        )
+        save_msg_map(sent.message_id, user_id)
+        last_msg_time[user_id] = now
+        await message.answer("✅ Отправлено на модерацию!")
+    except Exception as e:
+        print(f"ОШИБКА ОТПРАВКИ В ГРУППУ: {e}")
+        await message.answer("❌ Ошибка отправки, попробуй позже.")
+
+
+@dp.message(F.chat.id == ADMIN_GROUP_ID, F.reply_to_message)
+async def reply_to_author(message: Message):
+    if message.text and message.text.startswith("/"):
+        return
+
+    target_user_id = get_author_by_msg(message.reply_to_message.message_id)
+    if not target_user_id:
+        return
+
+    try:
+        if message.text:
+            await bot.send_message(
+                chat_id=target_user_id,
+                text=f"💬 <b>Ответ от админа:</b>\n\n{message.html_text}",
+            )
+        else:
+            await bot.copy_message(
+                chat_id=target_user_id,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+            )
+        await message.reply("✅ Ответ отправлен автору.")
+    except Exception as e:
+        await message.reply(f"❌ Не удалось отправить: {e}")
+
+
+@dp.callback_query(F.data.startswith("info:"))
+async def cb_info(callback: CallbackQuery):
+    user_id = int(callback.data.split(":")[1])
+    data = get_user(user_id)
+    if data:
+        username, full_name = data
+        text = f"👤 Имя: {full_name}\n🔗 Юз: {username}\n🆔 ID: {user_id}"
+    else:
+        text = f"🆔 ID: {user_id}\n(данные не найдены)"
+    await callback.answer(text, show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("pub:"))
+async def cb_publish(callback: CallbackQuery):
+    msg = callback.message
+    reply_post_id = int(callback.data.split(":")[1])
+
+    header = (
+        f'↩️ <b>Ответ на <a href="{post_link(reply_post_id)}">пост #{reply_post_id}</a></b>\n\n'
+        if reply_post_id
+        else ""
+    )
+
+    try:
+        if msg.text:
+            sent = await bot.send_message(
+                chat_id=CHANNEL_ID,
+                text=header + msg.html_text + FOOTER,
+                disable_web_page_preview=True,
+            )
+        elif msg.caption is not None:
+            sent = await bot.copy_message(
+                chat_id=CHANNEL_ID,
+                from_chat_id=msg.chat.id,
+                message_id=msg.message_id,
+                caption=header + msg.html_text + FOOTER,
+            )
+        else:
+            has_caption_support = bool(
+                msg.photo or msg.video or msg.animation or msg.audio or msg.document
+            )
+            sent = await bot.copy_message(
+                chat_id=CHANNEL_ID,
+                from_chat_id=msg.chat.id,
+                message_id=msg.message_id,
+                caption=(header + FOOTER.strip()) if has_caption_support else None,
+            )
+
+        await bot.edit_message_reply_markup(
+            chat_id=CHANNEL_ID,
+            message_id=sent.message_id,
+            reply_markup=channel_reply_keyboard(sent.message_id),
+        )
+
+        await msg.edit_reply_markup(reply_markup=None)
+        await msg.reply(f"✅ Опубликовал: {callback.from_user.full_name}")
+        await callback.answer("Опубликовано в канал!")
+    except Exception as e:
+        print(f"ОШИБКА ПУБЛИКАЦИИ В КАНАЛ: {e}")
+        await callback.answer(f"Ошибка: {e}", show_alert=True)
+
+
+@dp.callback_query(F.data == "del")
+async def cb_delete(callback: CallbackQuery):
+    await callback.message.delete()
+    await callback.answer("Удалено")
+
+
+@dp.callback_query(F.data.startswith("ban:"))
+async def cb_ban(callback: CallbackQuery):
+    user_id = int(callback.data.split(":")[1])
+    ban_user(user_id)
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.reply(
+        f"🚫 Пользователь <code>{user_id}</code> забанен ({callback.from_user.full_name})."
+    )
+    await callback.answer("Автор забанен!")
+
+
+async def main():
+    await bot.delete_webhook(drop_pending_updates=True)
+    print("Бот запущен!")
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
